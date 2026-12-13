@@ -416,19 +416,22 @@ Rcpp::NumericVector dmvnrm_arma_2026(Rcpp::NumericMatrix const &x,
     return out;
 }
 
-// Vectorizable full-precision (~1 ULP) exp() for normal finite blocks
+// Vectorizable full-precision (~1 ULP) exp() for a contiguous block:
+// writes exp(x) = 2^k * exp(r) with |r| <= ln(2)/2 using Cody-Waite reduction
+// and a degree-12 polynomial, falling back to std::exp for edge cases.
 static inline void exp_block_fast(double const* __restrict__ in,
                                   double* __restrict__ out,
                                   int const len) {
     constexpr double INV_LN2 = 1.44269504088896340736;
     constexpr double LN2_HI  = 6.93147180369123816490e-01;
     constexpr double LN2_LO  = 1.90821492927058770002e-10;
-    constexpr double MAGIC   = 6755399441055744.0; // 1.5 * 2^52
+    constexpr double MAGIC   = 6755399441055744.0; // 1.5 * 2^52 (fast round-to-int)
     constexpr double c2  = 0.5, c3 = 1.0/6.0, c4 = 1.0/24.0, c5 = 1.0/120.0,
                      c6  = 1.0/720.0, c7 = 1.0/5040.0, c8 = 1.0/40320.0,
                      c9  = 1.0/362880.0, c10 = 1.0/3628800.0,
                      c11 = 1.0/39916800.0, c12 = 1.0/479001600.0;
 
+    // Fast path requires every value to stay in normal finite double range
     bool all_normal = true;
     for (int b = 0; b < len; ++b) {
         double const v = in[b];
@@ -438,6 +441,7 @@ static inline void exp_block_fast(double const* __restrict__ in,
         #pragma omp simd
         for (int b = 0; b < len; ++b) {
             double const x = in[b];
+            // Round x / ln(2) to nearest integer k and construct 2^k in IEEE-754 bits
             double const s = x * INV_LN2 + MAGIC;
             double const kd = s - MAGIC;
             uint64_t s_bits;
@@ -446,6 +450,7 @@ static inline void exp_block_fast(double const* __restrict__ in,
             double pow2k;
             std::memcpy(&pow2k, &pow2k_bits, sizeof(pow2k));
 
+            // Reduced argument r = x - k * ln(2), then exp(r) via Estrin's scheme
             double const r  = (x - kd * LN2_HI) - kd * LN2_LO;
             double const r2 = r * r, r4 = r2 * r2, r8 = r4 * r4;
             double const q0 = (1.0 + r) + r2 * (c2 + c3 * r);
@@ -454,6 +459,7 @@ static inline void exp_block_fast(double const* __restrict__ in,
             out[b] = ((q0 + r4 * q1) + r8 * (q2 + r4 * c12)) * pow2k;
         }
     } else {
+        // Exact fallback for subnormals, overflow, NaN, or Inf
         for (int b = 0; b < len; ++b) {
             double const x = in[b];
             out[b] = (x < -745.1332191019412) ? 0.0 : std::exp(x);
@@ -461,7 +467,9 @@ static inline void exp_block_fast(double const* __restrict__ in,
     }
 }
 
-// Register-blocked portable C++ + RcppArmadillo (zero CPU intrinsics)
+// Register-blocked portable C++ + RcppArmadillo (zero CPU intrinsics):
+// processes B = 256 rows per L1-cache block in V = 4-row micro-tiles, tiling
+// 4 columns of rooti at a time so z0..z3 stay in CPU registers.
 // [[Rcpp::export]]
 Rcpp::NumericVector dmvnrm_arma_fast_2026(Rcpp::NumericMatrix const &x,
                                           Rcpp::NumericVector const &mean,
@@ -494,10 +502,13 @@ Rcpp::NumericVector dmvnrm_arma_fast_2026(Rcpp::NumericMatrix const &x,
         int const len = (i0 + B <= n) ? B : (n - i0);
         alignas(64) double qbuf[B];
 
+        // Main loop: V = 4 contiguous rows at a time
         int b = 0;
         for (; b + V <= len; b += V) {
             double q[V] = {0.0, 0.0, 0.0, 0.0};
             int j = 0;
+            // 4-column tile of upper-triangular rooti: load each x[, k] once,
+            // accumulate into z0..z3 in registers, then add squares to q
             for (; j + 3 < d; j += 4) {
                 double const* uc0 = uptr + static_cast<size_t>(j) * d;
                 double const* uc1 = uc0 + d;
@@ -518,6 +529,7 @@ Rcpp::NumericVector dmvnrm_arma_fast_2026(Rcpp::NumericMatrix const &x,
                         z2[v] += a2 * xv; z3[v] += a3 * xv;
                     }
                 }
+                // Upper-triangular corner for k = j+1, j+2, j+3
                 {
                     double const a1 = uc1[j + 1], a2 = uc2[j + 1], a3 = uc3[j + 1];
                     double const* __restrict__ xk = xptr + static_cast<size_t>(j + 1) * n + i0 + b;
@@ -543,6 +555,7 @@ Rcpp::NumericVector dmvnrm_arma_fast_2026(Rcpp::NumericMatrix const &x,
                     }
                 }
             }
+            // Remainder columns (when d is not a multiple of 4)
             for (; j < d; ++j) {
                 double const* uc0 = uptr + static_cast<size_t>(j) * d;
                 double z0[V];
@@ -557,6 +570,7 @@ Rcpp::NumericVector dmvnrm_arma_fast_2026(Rcpp::NumericMatrix const &x,
             }
             for (int v = 0; v < V; ++v) qbuf[b + v] = other_terms - 0.5 * q[v];
         }
+        // Scalar tail for remaining rows (< 4)
         for (; b < len; ++b) {
             double q = 0.0;
             for (int j = 0; j < d; ++j) {
