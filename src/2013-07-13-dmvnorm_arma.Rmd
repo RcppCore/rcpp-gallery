@@ -314,7 +314,7 @@ glance:
    second pass over the output vector and parallelizes the exponentials across
    cores.
 4. **Register tiling & vectorizable `exp()` (AI-assisted micro-kernel):** In
-   `dmvnrm_arma_fast_2026`, we push one tier further — still 100% standard,
+   `dmvnrm_arma_AI_2026`, we push one tier further — still 100% standard,
    portable C++ with no CPU intrinsics — by tiling 4 rows by 4 columns of
    `rooti` so intermediate accumulators stay in CPU registers (avoiding L1
    write-backs) and using a vectorizable full-precision (~1 ULP) Cody–Waite
@@ -345,8 +345,9 @@ Rcpp::NumericVector overhead_rcpp_zerocopy(Rcpp::NumericMatrix const &x) {
 ```
 
 Now we define both 2026 implementations — `dmvnrm_arma_2026` (short, idiomatic
-R-like RcppArmadillo with zero raw pointers) and `dmvnrm_arma_fast_2026`
-(register-blocked portable C++ with RcppArmadillo Cholesky decomposition):
+R-like RcppArmadillo with zero raw pointers) and `dmvnrm_arma_AI_2026`
+(AI-assisted register-blocked portable C++ with RcppArmadillo Cholesky
+decomposition):
 
 ```{r, engine='Rcpp'}
 // [[Rcpp::depends(RcppArmadillo)]]
@@ -471,11 +472,11 @@ static inline void exp_block_fast(double const* __restrict__ in,
 // processes B = 256 rows per L1-cache block in V = 4-row micro-tiles, tiling
 // 4 columns of rooti at a time so z0..z3 stay in CPU registers.
 // [[Rcpp::export]]
-Rcpp::NumericVector dmvnrm_arma_fast_2026(Rcpp::NumericMatrix const &x,
-                                          Rcpp::NumericVector const &mean,
-                                          Rcpp::NumericMatrix const &sigma,
-                                          bool const logd = false,
-                                          int const cores = 1) {
+Rcpp::NumericVector dmvnrm_arma_AI_2026(Rcpp::NumericMatrix const &x,
+                                        Rcpp::NumericVector const &mean,
+                                        Rcpp::NumericMatrix const &sigma,
+                                        bool const logd = false,
+                                        int const cores = 1) {
     int const n = x.nrow(), d = x.ncol();
     Rcpp::NumericVector out(Rcpp::no_init(n));
     if (n == 0) return out;
@@ -594,16 +595,17 @@ Rcpp::NumericVector dmvnrm_arma_fast_2026(Rcpp::NumericMatrix const &x,
 }
 ```
 
-Because `dmvnrm_arma_fast_2026` is written in clean, register-blocked standard
-C++ with stride-1 inner loops, modern compilers can auto-vectorize it
-automatically — compiling the exact same code with `-O3 -march=native` unlocks
-AVX2/FMA or NEON instructions without hand-written intrinsics.
+Because `dmvnrm_arma_AI_2026` is written in register-blocked standard C++ with
+stride-1 inner loops, modern compilers can auto-vectorize it automatically —
+compiling the exact same code with `-O3 -march=native` unlocks AVX2/FMA or NEON
+instructions without hand-written intrinsics.
 
 ### Benchmarks
 
 We simulate the classic `n = 900,000, d = 8` dataset first, and define a small
-helper to display speedups relative to current `mvtnorm::dmvnorm()` (`1.00x`) as
-clean Markdown tables via `knitr::kable()`:
+helper to display speedups relative to current `mvtnorm::dmvnorm()` (`1.00x`)
+alongside the thread count (`cores`) as clean Markdown tables via
+`knitr::kable()`:
 
 ```{r}
 set.seed(123)
@@ -612,12 +614,19 @@ means <- rnorm(8)
 X     <- mvtnorm::rmvnorm(900000, means, sigma)
 
 require(rbenchmark)
-format_bench <- function(res, ref = "dmvnorm") {
+format_bench <- function(res, n_cores = cores, ref = "dmvnorm") {
     ref_time <- res$elapsed[res$test == ref]
-    res$speedup <- sprintf("%.2fx", ref_time / res$elapsed)
-    res <- res[order(res$elapsed), c("test", "replications", "elapsed", "speedup")]
-    rownames(res) <- NULL
-    knitr::kable(res, align = c("l", "r", "r", "r"))
+    out <- data.frame(
+        implementation = sub("_(1c|mc)$", "", res$test),
+        cores          = ifelse(grepl("(^|_)mc($|_)", res$test), n_cores, 1L),
+        replications   = res$replications,
+        elapsed        = res$elapsed,
+        speedup        = sprintf("%.2fx", ref_time / res$elapsed),
+        stringsAsFactors = FALSE
+    )
+    out <- out[order(out$elapsed), ]
+    rownames(out) <- NULL
+    knitr::kable(out, align = c("l", "r", "r", "r", "r"))
 }
 ```
 
@@ -638,21 +647,20 @@ Now we run the classic `n = 900,000, d = 8` benchmark (`log = FALSE`) across all
 implementations from 2013 through 2026:
 
 ```{r}
-cat(sprintf("Using %d physical cores for multi-core (_mc) runs\n", cores))
 res_d8 <- benchmark(
-    dmvnorm                  = mvtnorm::dmvnorm(X, means, sigma, log = FALSE),
-    dMvn                     = dMvn(X, means, sigma, log = FALSE),
-    dmvnorm_arma_2013        = dmvnorm_arma_2013(X, means, sigma, FALSE),
-    dmvnrm_arma_2013         = dmvnrm_arma_2013(X, means, sigma, FALSE),
-    dmvnrm_arma_mc_2013      = dmvnrm_arma_mc_2013(X, means, sigma, FALSE, cores),
-    dmvnorm_arma_2020        = dmvnorm_arma_2020(X, means, sigma, FALSE),
-    dmvnrm_arma_2020         = dmvnrm_arma_2020(X, means, sigma, FALSE),
-    dmvnrm_arma_fast_2020    = dmvnrm_arma_fast_2020(X, means, sigma, FALSE),
-    dmvnrm_arma_mc_2020      = dmvnrm_arma_mc_2020(X, means, sigma, FALSE, cores),
-    dmvnrm_arma_2026         = dmvnrm_arma_2026(X, means, sigma, FALSE, 1L),
-    dmvnrm_arma_mc_2026      = dmvnrm_arma_2026(X, means, sigma, FALSE, cores),
-    dmvnrm_arma_fast_2026    = dmvnrm_arma_fast_2026(X, means, sigma, FALSE, 1L),
-    dmvnrm_arma_fast_mc_2026 = dmvnrm_arma_fast_2026(X, means, sigma, FALSE, cores),
+    dmvnorm                = mvtnorm::dmvnorm(X, means, sigma, log = FALSE),
+    dMvn                   = dMvn(X, means, sigma, log = FALSE),
+    dmvnorm_arma_2013      = dmvnorm_arma_2013(X, means, sigma, FALSE),
+    dmvnrm_arma_2013       = dmvnrm_arma_2013(X, means, sigma, FALSE),
+    dmvnrm_arma_mc_2013    = dmvnrm_arma_mc_2013(X, means, sigma, FALSE, cores),
+    dmvnorm_arma_2020      = dmvnorm_arma_2020(X, means, sigma, FALSE),
+    dmvnrm_arma_2020       = dmvnrm_arma_2020(X, means, sigma, FALSE),
+    dmvnrm_arma_fast_2020  = dmvnrm_arma_fast_2020(X, means, sigma, FALSE),
+    dmvnrm_arma_mc_2020    = dmvnrm_arma_mc_2020(X, means, sigma, FALSE, cores),
+    dmvnrm_arma_2026_1c    = dmvnrm_arma_2026(X, means, sigma, FALSE, 1L),
+    dmvnrm_arma_2026_mc    = dmvnrm_arma_2026(X, means, sigma, FALSE, cores),
+    dmvnrm_arma_AI_2026_1c = dmvnrm_arma_AI_2026(X, means, sigma, FALSE, 1L),
+    dmvnrm_arma_AI_2026_mc = dmvnrm_arma_AI_2026(X, means, sigma, FALSE, cores),
     replications = 50
 )
 format_bench(res_d8)
@@ -672,14 +680,14 @@ means_hi <- rnorm(d_hi)
 X_hi     <- mvtnorm::rmvnorm(20000, means_hi, sigma_hi)
 
 res_d100_log <- benchmark(
-    dmvnorm                  = mvtnorm::dmvnorm(X_hi, means_hi, sigma_hi, log = TRUE),
-    dMvn                     = dMvn(X_hi, means_hi, sigma_hi, log = TRUE),
-    dmvnrm_arma_fast_2020    = dmvnrm_arma_fast_2020(X_hi, means_hi, sigma_hi, TRUE),
-    dmvnrm_arma_mc_2020      = dmvnrm_arma_mc_2020(X_hi, means_hi, sigma_hi, TRUE, cores),
-    dmvnrm_arma_2026         = dmvnrm_arma_2026(X_hi, means_hi, sigma_hi, TRUE, 1L),
-    dmvnrm_arma_mc_2026      = dmvnrm_arma_2026(X_hi, means_hi, sigma_hi, TRUE, cores),
-    dmvnrm_arma_fast_2026    = dmvnrm_arma_fast_2026(X_hi, means_hi, sigma_hi, TRUE, 1L),
-    dmvnrm_arma_fast_mc_2026 = dmvnrm_arma_fast_2026(X_hi, means_hi, sigma_hi, TRUE, cores),
+    dmvnorm                = mvtnorm::dmvnorm(X_hi, means_hi, sigma_hi, log = TRUE),
+    dMvn                   = dMvn(X_hi, means_hi, sigma_hi, log = TRUE),
+    dmvnrm_arma_fast_2020  = dmvnrm_arma_fast_2020(X_hi, means_hi, sigma_hi, TRUE),
+    dmvnrm_arma_mc_2020    = dmvnrm_arma_mc_2020(X_hi, means_hi, sigma_hi, TRUE, cores),
+    dmvnrm_arma_2026_1c    = dmvnrm_arma_2026(X_hi, means_hi, sigma_hi, TRUE, 1L),
+    dmvnrm_arma_2026_mc    = dmvnrm_arma_2026(X_hi, means_hi, sigma_hi, TRUE, cores),
+    dmvnrm_arma_AI_2026_1c = dmvnrm_arma_AI_2026(X_hi, means_hi, sigma_hi, TRUE, 1L),
+    dmvnrm_arma_AI_2026_mc = dmvnrm_arma_AI_2026(X_hi, means_hi, sigma_hi, TRUE, cores),
     replications = 50
 )
 format_bench(res_d100_log)
@@ -697,19 +705,19 @@ optimization:
   low-dimensional problems (`d = 8`), where memory bandwidth quickly becomes the
   limiting factor, this readable version already captures most of the available
   speedup over the 2020 implementation.
-- **Low-level micro-optimization (`dmvnrm_arma_fast_2026`):** Register tiling
-  and `exp_block_fast` are noticeably harder to read than idiomatic
-  RcppArmadillo. Yet the gains are substantial whenever computation rather than
-  memory bandwidth is the bottleneck — especially on a **single core** (where
-  `dmvnrm_arma_fast_2026` more than doubles `dmvnrm_arma_2026` at `d = 8`) or in
+- **Low-level micro-optimization (`dmvnrm_arma_AI_2026`):** Register tiling and
+  `exp_block_fast` are noticeably harder to read than idiomatic RcppArmadillo.
+  Yet the gains are substantial whenever computation rather than memory
+  bandwidth is the bottleneck — especially on a **single core** (where
+  `dmvnrm_arma_AI_2026` more than doubles `dmvnrm_arma_2026` at `d = 8`) or in
   **higher dimensions** (`d = 100`, where it more than doubles
-  `dmvnrm_arma_mc_2026` even across all cores).
+  `dmvnrm_arma_2026` even across all cores).
 - **A candid note on AI-assisted optimization:** Historically, getting beyond
   mathematical and statistical insights (such as Cholesky factorization and
   triangular solves) into hand-tuned register blocking and IEEE-754 polynomial
   approximations required specialized systems-programming work that was rarely
   worth doing by hand for a statistical routine. Being open about the workflow
-  here: `dmvnrm_arma_fast_2026` and `exp_block_fast` were developed and profiled
+  here: `dmvnrm_arma_AI_2026` and `exp_block_fast` were developed and profiled
   with AI assistance. Beyond algorithmic optimization grounded in math and
   statistics, AI can push low-level C++ performance significantly further —
   provided every optimization is backed by thorough numerical verification
@@ -734,8 +742,8 @@ all(
     isTRUE(all.equal(truth_d8, drop(dmvnrm_arma_fast_2020(X, means, sigma, FALSE)))),
     isTRUE(all.equal(truth_d8, drop(dmvnrm_arma_mc_2020(X, means, sigma, FALSE, cores)))),
     isTRUE(all.equal(truth_d8, dmvnrm_arma_2026(X, means, sigma, FALSE, cores))),
-    isTRUE(all.equal(truth_d8, dmvnrm_arma_fast_2026(X, means, sigma, FALSE, cores))),
+    isTRUE(all.equal(truth_d8, dmvnrm_arma_AI_2026(X, means, sigma, FALSE, cores))),
     isTRUE(all.equal(truth_d100_log, dmvnrm_arma_2026(X_hi, means_hi, sigma_hi, TRUE, cores))),
-    isTRUE(all.equal(truth_d100_log, dmvnrm_arma_fast_2026(X_hi, means_hi, sigma_hi, TRUE, cores)))
+    isTRUE(all.equal(truth_d100_log, dmvnrm_arma_AI_2026(X_hi, means_hi, sigma_hi, TRUE, cores)))
 )
 ```
