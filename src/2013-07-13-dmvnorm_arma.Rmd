@@ -51,7 +51,7 @@ parallelized with OpenMP, and the code stays concise and R-like. For instance,
 the inverse Cholesky decomposition can be moved inside the loop if varying
 covariance matrices are needed. (Multiplying by a precomputed inverse Cholesky
 factor is faster but slightly less numerically stable than a triangular
-backsolve, as used in `Mahalanobis` below.)
+backsolve, as used in `Mahalanobis_2020` below.)
 
 We also include the original 2013 translation of `mvtnorm::dmvnorm()`
 (`dmvnorm_arma_2013`) and the original OpenMP version (`dmvnrm_arma_mc_2013`).
@@ -294,91 +294,119 @@ architecture-specific SIMD intrinsics? Profiling `dmvnrm_arma_mc_2020` on a
 `900,000 x 8` matrix reveals four major bottlenecks that remain hidden at first
 glance:
 
-1. **Hidden R-to-Armadillo copies (not Rcpp itself):** Passing an R matrix to
-   `arma::mat const &x` looks like pass-by-reference in C++, but RcppArmadillo
-   must still allocate a temporary `arma::mat` and copy all 57.6 MB of `X` from
-   R on entry (and returning `arma::vec` allocates and copies 7.2 MB on exit).
-   Rcpp itself has virtually zero overhead: accepting `Rcpp::NumericMatrix const &x`,
-   wrapping it in a zero-copy Armadillo view `arma::mat(ptr, n, d, false, true)`,
-   and returning `Rcpp::NumericVector(Rcpp::no_init(n))` eliminates all ~65 MB
-   of single-threaded copying while keeping Armadillo's R-like API.
+1. **Copying the result (the input is already free):** RcppArmadillo maps a
+   `const arma::mat &` argument straight onto R's memory, so the 2020
+   signatures read `X` without copying it; only the by-value `arma::mat x` of
+   the 2013 signatures copies all 57.6 MB on entry. The return value is a
+   different story: returning an `arma::vec` allocates the result twice and
+   copies its 7.2 MB into a fresh R object on a single thread (an `n x 1`
+   matrix, which is why the checks at the end call `drop()`). Allocating the
+   result in R with `Rcpp::NumericVector(Rcpp::no_init(n))` and wrapping it in
+   an Armadillo view `arma::vec(out.begin(), n, false, true)` keeps Armadillo's
+   R-like API while writing directly into R's memory.
 2. **Column-major memory layout:** R and Armadillo store matrices column by
    column. Iterating row-wise (`x.row(i)`) jumps `n * 8` bytes (7.2 MB) between
    adjacent entries of a row. Processing small contiguous **row blocks**
-   (`B = 256` rows, fitting comfortably in L1 cache) lets us stream stride-1
+   (`B = 256` rows, fitting in L1/L2 cache) lets us stream stride-1
    down each column.
-3. **Precomputed mean shift & fused `exp()`:** Since
-   `(x_i - mean) * rooti = x_i * rooti - mean * rooti`, we precompute
-   `shift = mu * rooti` once outside the loop instead of subtracting `mean`
-   from every row. Moving `exp()` inside the parallel block loop avoids a
-   second pass over the output vector and parallelizes the exponentials across
-   cores.
+3. **Block-wise centering & fused `exp()`:** Instead of materializing
+   `x.row(i) - mean` one row at a time, we subtract the mean from each block
+   once, while its columns are in cache. (It is tempting to skip the
+   subtraction altogether: since
+   `(x_i - mean) * rooti = x_i * rooti - mean * rooti`, one could precompute
+   `mean * rooti` once. But that subtracts two large, nearly equal numbers
+   whenever the mean is large relative to the spread of the data and costs
+   several digits of accuracy; centering first is nearly free and keeps full
+   precision.) Moving `exp()` inside the parallel block loop avoids a second
+   pass over the output vector and parallelizes the exponentials across cores.
 4. **Register tiling & vectorizable `exp()` (AI-assisted micro-kernel):** In
-   `dmvnrm_arma_AI_2026`, we push one tier further — still 100% standard,
-   portable C++ with no CPU intrinsics — by tiling 4 rows by 4 columns of
-   `rooti` so intermediate accumulators stay in CPU registers (avoiding L1
-   write-backs) and using a vectorizable full-precision (~1 ULP) Cody–Waite
-   polynomial `exp()` (`exp_block_fast`) for normal finite log-densities
-   (falling back to `std::exp` for subnormals, overflow, or non-finite inputs).
-   We also gate OpenMP on problem size so small MCMC batches never pay
-   thread-pool overhead. Notice that unlike `dmvnrm_arma_2026`, this code is
-   substantially harder for most human developers to read or write by hand; we
-   return to that trade-off below.
+   `dmvnrm_arma_AI_2026`, we push one tier further — still portable C++ with
+   no CPU intrinsics, only the widely supported `__restrict__` and
+   `#pragma omp simd` hints — by tiling 4 rows by 4 columns of `rooti` so
+   intermediate accumulators stay in CPU registers (avoiding L1 write-backs)
+   and using a vectorizable `exp()` (`exp_block_fast`: Cody–Waite range
+   reduction plus a degree-12 Taylor polynomial, within a few ULP of
+   `std::exp`) for normal finite log-densities (falling back to `std::exp` for
+   subnormals, overflow, or non-finite inputs). Notice that unlike
+   `dmvnrm_arma_2026`, this code is substantially harder for most human
+   developers to read or write by hand; we return to that trade-off below.
 
-First, we can verify the exact Rcpp zero-copy vs. Armadillo copy cost directly:
+Both 2026 functions also gate OpenMP on problem size, so small MCMC batches
+never pay thread-pool overhead, and check the dimensions of `mean` and `sigma`
+up front, since code that indexes blocks of memory directly would otherwise
+read out of bounds rather than raise an error.
+
+First, we can measure these copies directly. Each function below does nothing
+but accept `X` and return an uninitialized vector of length `n`:
 
 ```{r, engine='Rcpp'}
 // [[Rcpp::depends(RcppArmadillo)]]
 #include <RcppArmadillo.h>
 
+// 2013-style signature: by-value input (copied), arma::vec result (copied)
 // [[Rcpp::export]]
-arma::vec overhead_arma_copy(arma::mat const &x) {
+arma::vec overhead_by_value(arma::mat x) {
     arma::vec out(x.n_rows, arma::fill::none);
     return out;
 }
 
+// 2020-style signature: const-reference input (free), arma::vec result (copied)
 // [[Rcpp::export]]
-Rcpp::NumericVector overhead_rcpp_zerocopy(Rcpp::NumericMatrix const &x) {
-    Rcpp::NumericVector out(Rcpp::no_init(x.nrow()));
+arma::vec overhead_arma_return(arma::mat const &x) {
+    arma::vec out(x.n_rows, arma::fill::none);
+    return out;
+}
+
+// 2026-style signature: const-reference input (free), result allocated in R
+// [[Rcpp::export]]
+Rcpp::NumericVector overhead_none(arma::mat const &x) {
+    Rcpp::NumericVector out(Rcpp::no_init(x.n_rows));
     return out;
 }
 ```
 
-Now we define both 2026 implementations — `dmvnrm_arma_2026` (short, idiomatic
-R-like RcppArmadillo with zero raw pointers) and `dmvnrm_arma_AI_2026`
-(AI-assisted register-blocked portable C++ with RcppArmadillo Cholesky
-decomposition):
+Now we define both 2026 implementations — `dmvnrm_arma_2026` (short, idiomatic,
+R-like RcppArmadillo) and `dmvnrm_arma_AI_2026` (AI-assisted register-blocked
+portable C++ with RcppArmadillo Cholesky decomposition):
 
 ```{r, engine='Rcpp'}
 // [[Rcpp::depends(RcppArmadillo)]]
 // [[Rcpp::plugins(openmp)]]
 #include <RcppArmadillo.h>
-#include <omp.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
 static double const log2pi = std::log(2.0 * M_PI);
 
-// Idiomatic, R-like zero-copy RcppArmadillo with column-major blocking
+// Both functions below index blocks of memory directly, so a mean or sigma of
+// the wrong size must be caught here rather than read out of bounds
+static inline void check_dims(arma::mat const &x,
+                              arma::rowvec const &mean,
+                              arma::mat const &sigma) {
+    if (mean.n_elem != x.n_cols)
+        Rcpp::stop("length(mean) must equal ncol(x)");
+    if (sigma.n_rows != x.n_cols || sigma.n_cols != x.n_cols)
+        Rcpp::stop("sigma must be a square matrix of dimension ncol(x)");
+}
+
+// Idiomatic, R-like RcppArmadillo with column-major blocking and no copies
+// of the input or the result
 // [[Rcpp::export]]
-Rcpp::NumericVector dmvnrm_arma_2026(Rcpp::NumericMatrix const &x,
-                                     Rcpp::NumericVector const &mean,
-                                     Rcpp::NumericMatrix const &sigma,
+Rcpp::NumericVector dmvnrm_arma_2026(arma::mat const &x,
+                                     arma::rowvec const &mean,
+                                     arma::mat const &sigma,
                                      bool const logd = false,
                                      int const cores = 1) {
     using arma::uword;
-    uword const n = x.nrow(), d = x.ncol();
-    Rcpp::NumericVector out(Rcpp::no_init(n));
+    check_dims(x, mean, sigma);
+    uword const n = x.n_rows, d = x.n_cols;
 
-    // Zero-copy Armadillo views into R's memory
-    arma::mat const X(const_cast<double*>(x.begin()), n, d, false, true);
-    arma::mat const S(const_cast<double*>(sigma.begin()), d, d, false, true);
-    arma::rowvec const mu(const_cast<double*>(mean.begin()), d, false, true);
+    // Allocate the result in R and let Armadillo write straight into it
+    Rcpp::NumericVector out(Rcpp::no_init(n));
     arma::vec out_v(out.begin(), n, false, true);
 
-    arma::mat const rooti = arma::inv(arma::trimatu(arma::chol(S)));
-    arma::rowvec const shift = mu * rooti;
+    arma::mat const rooti = arma::inv(arma::trimatu(arma::chol(sigma)));
     double const other_terms = arma::sum(arma::log(rooti.diag()))
                                - 0.5 * static_cast<double>(d) * log2pi;
 
@@ -388,6 +416,7 @@ Rcpp::NumericVector dmvnrm_arma_2026(Rcpp::NumericMatrix const &x,
 
     #pragma omp parallel if(use_cores > 1) num_threads(use_cores)
     {
+        arma::mat xc(B, d);   // centered copy of the current block of rows
         arma::vec q(B), z(B);
         #pragma omp for schedule(static)
         for (uword blk = 0; blk < nb; ++blk) {
@@ -395,31 +424,33 @@ Rcpp::NumericVector dmvnrm_arma_2026(Rcpp::NumericMatrix const &x,
             uword const len = std::min(B, n - i0);
             uword const i1 = i0 + len - 1;
 
-            auto qh = q.head(len);
-            auto zh = z.head(len);
-            qh.zeros();
+            for (uword k = 0; k < d; ++k) {
+                xc.col(k).head(len) = x.col(k).subvec(i0, i1) - mean[k];
+            }
 
+            q.head(len).zeros();
             for (uword j = 0; j < d; ++j) {
-                zh = rooti.at(0, j) * X.col(0).subvec(i0, i1) - shift[j];
+                z.head(len) = rooti.at(0, j) * xc.col(0).head(len);
                 for (uword k = 1; k <= j; ++k) {
-                    zh += rooti.at(k, j) * X.col(k).subvec(i0, i1);
+                    z.head(len) += rooti.at(k, j) * xc.col(k).head(len);
                 }
-                qh += arma::square(zh);
+                q.head(len) += arma::square(z.head(len));
             }
 
             if (logd) {
-                out_v.subvec(i0, i1) = other_terms - 0.5 * qh;
+                out_v.subvec(i0, i1) = other_terms - 0.5 * q.head(len);
             } else {
-                out_v.subvec(i0, i1) = arma::exp(other_terms - 0.5 * qh);
+                out_v.subvec(i0, i1) = arma::exp(other_terms - 0.5 * q.head(len));
             }
         }
     }
     return out;
 }
 
-// Vectorizable full-precision (~1 ULP) exp() for a contiguous block:
-// writes exp(x) = 2^k * exp(r) with |r| <= ln(2)/2 using Cody-Waite reduction
-// and a degree-12 polynomial, falling back to std::exp for edge cases.
+// Vectorizable exp() for a contiguous block, within a few ULP of std::exp:
+// writes exp(x) = 2^k * exp(r) with |r| <= ln(2)/2 using Cody-Waite range
+// reduction and a degree-12 Taylor polynomial, falling back to std::exp for
+// edge cases.
 static inline void exp_block_fast(double const* __restrict__ in,
                                   double* __restrict__ out,
                                   int const len) {
@@ -469,29 +500,27 @@ static inline void exp_block_fast(double const* __restrict__ in,
 }
 
 // Register-blocked portable C++ + RcppArmadillo (zero CPU intrinsics):
-// processes B = 256 rows per L1-cache block in V = 4-row micro-tiles, tiling
+// processes B = 256 rows per cache block in V = 4-row micro-tiles, tiling
 // 4 columns of rooti at a time so z0..z3 stay in CPU registers.
 // [[Rcpp::export]]
-Rcpp::NumericVector dmvnrm_arma_AI_2026(Rcpp::NumericMatrix const &x,
-                                        Rcpp::NumericVector const &mean,
-                                        Rcpp::NumericMatrix const &sigma,
+Rcpp::NumericVector dmvnrm_arma_AI_2026(arma::mat const &x,
+                                        arma::rowvec const &mean,
+                                        arma::mat const &sigma,
                                         bool const logd = false,
                                         int const cores = 1) {
-    int const n = x.nrow(), d = x.ncol();
+    check_dims(x, mean, sigma);
+    int const n = static_cast<int>(x.n_rows), d = static_cast<int>(x.n_cols);
     Rcpp::NumericVector out(Rcpp::no_init(n));
     if (n == 0) return out;
 
-    arma::mat const S(const_cast<double*>(sigma.begin()), d, d, false, true);
-    arma::rowvec const mu(const_cast<double*>(mean.begin()), d, false, true);
-    arma::mat const rooti = arma::inv(arma::trimatu(arma::chol(S)));
-    arma::rowvec const shift = mu * rooti;
+    arma::mat const rooti = arma::inv(arma::trimatu(arma::chol(sigma)));
     double const other_terms = arma::sum(arma::log(rooti.diag()))
                                - 0.5 * static_cast<double>(d) * log2pi;
 
-    double const* xptr = x.begin();
+    double const* xptr = x.memptr();
     double* optr = out.begin();
     double const* uptr = rooti.memptr();
-    double const* cptr = shift.memptr();
+    double const* mptr = mean.memptr();
 
     constexpr int B = 256, V = 4;
     int const nb = (n + B - 1) / B;
@@ -508,24 +537,22 @@ Rcpp::NumericVector dmvnrm_arma_AI_2026(Rcpp::NumericMatrix const &x,
         for (; b + V <= len; b += V) {
             double q[V] = {0.0, 0.0, 0.0, 0.0};
             int j = 0;
-            // 4-column tile of upper-triangular rooti: load each x[, k] once,
-            // accumulate into z0..z3 in registers, then add squares to q
+            // 4-column tile of upper-triangular rooti: load and center each
+            // x[, k] once, accumulate into z0..z3 in registers, then add
+            // squares to q
             for (; j + 3 < d; j += 4) {
                 double const* uc0 = uptr + static_cast<size_t>(j) * d;
                 double const* uc1 = uc0 + d;
                 double const* uc2 = uc1 + d;
                 double const* uc3 = uc2 + d;
-                double z0[V], z1[V], z2[V], z3[V];
-                double const mc0 = -cptr[j], mc1 = -cptr[j + 1],
-                             mc2 = -cptr[j + 2], mc3 = -cptr[j + 3];
-                for (int v = 0; v < V; ++v) {
-                    z0[v] = mc0; z1[v] = mc1; z2[v] = mc2; z3[v] = mc3;
-                }
+                double z0[V] = {0.0, 0.0, 0.0, 0.0}, z1[V] = {0.0, 0.0, 0.0, 0.0},
+                       z2[V] = {0.0, 0.0, 0.0, 0.0}, z3[V] = {0.0, 0.0, 0.0, 0.0};
                 for (int k = 0; k <= j; ++k) {
                     double const a0 = uc0[k], a1 = uc1[k], a2 = uc2[k], a3 = uc3[k];
+                    double const mk = mptr[k];
                     double const* __restrict__ xk = xptr + static_cast<size_t>(k) * n + i0 + b;
                     for (int v = 0; v < V; ++v) {
-                        double const xv = xk[v];
+                        double const xv = xk[v] - mk;
                         z0[v] += a0 * xv; z1[v] += a1 * xv;
                         z2[v] += a2 * xv; z3[v] += a3 * xv;
                     }
@@ -533,25 +560,28 @@ Rcpp::NumericVector dmvnrm_arma_AI_2026(Rcpp::NumericMatrix const &x,
                 // Upper-triangular corner for k = j+1, j+2, j+3
                 {
                     double const a1 = uc1[j + 1], a2 = uc2[j + 1], a3 = uc3[j + 1];
+                    double const mk = mptr[j + 1];
                     double const* __restrict__ xk = xptr + static_cast<size_t>(j + 1) * n + i0 + b;
                     for (int v = 0; v < V; ++v) {
-                        double const xv = xk[v];
+                        double const xv = xk[v] - mk;
                         z1[v] += a1 * xv; z2[v] += a2 * xv; z3[v] += a3 * xv;
                     }
                 }
                 {
                     double const a2 = uc2[j + 2], a3 = uc3[j + 2];
+                    double const mk = mptr[j + 2];
                     double const* __restrict__ xk = xptr + static_cast<size_t>(j + 2) * n + i0 + b;
                     for (int v = 0; v < V; ++v) {
-                        double const xv = xk[v];
+                        double const xv = xk[v] - mk;
                         z2[v] += a2 * xv; z3[v] += a3 * xv;
                     }
                 }
                 {
                     double const a3 = uc3[j + 3];
+                    double const mk = mptr[j + 3];
                     double const* __restrict__ xk = xptr + static_cast<size_t>(j + 3) * n + i0 + b;
                     for (int v = 0; v < V; ++v) {
-                        z3[v] += a3 * xk[v];
+                        z3[v] += a3 * (xk[v] - mk);
                         q[v] += z0[v]*z0[v] + z1[v]*z1[v] + z2[v]*z2[v] + z3[v]*z3[v];
                     }
                 }
@@ -559,13 +589,12 @@ Rcpp::NumericVector dmvnrm_arma_AI_2026(Rcpp::NumericMatrix const &x,
             // Remainder columns (when d is not a multiple of 4)
             for (; j < d; ++j) {
                 double const* uc0 = uptr + static_cast<size_t>(j) * d;
-                double z0[V];
-                double const mc0 = -cptr[j];
-                for (int v = 0; v < V; ++v) z0[v] = mc0;
+                double z0[V] = {0.0, 0.0, 0.0, 0.0};
                 for (int k = 0; k <= j; ++k) {
                     double const a0 = uc0[k];
+                    double const mk = mptr[k];
                     double const* __restrict__ xk = xptr + static_cast<size_t>(k) * n + i0 + b;
-                    for (int v = 0; v < V; ++v) z0[v] += a0 * xk[v];
+                    for (int v = 0; v < V; ++v) z0[v] += a0 * (xk[v] - mk);
                 }
                 for (int v = 0; v < V; ++v) q[v] += z0[v] * z0[v];
             }
@@ -576,9 +605,9 @@ Rcpp::NumericVector dmvnrm_arma_AI_2026(Rcpp::NumericMatrix const &x,
             double q = 0.0;
             for (int j = 0; j < d; ++j) {
                 double const* ucol = uptr + static_cast<size_t>(j) * d;
-                double z = -cptr[j];
+                double z = 0.0;
                 for (int k = 0; k <= j; ++k)
-                    z += ucol[k] * xptr[static_cast<size_t>(k) * n + i0 + b];
+                    z += ucol[k] * (xptr[static_cast<size_t>(k) * n + i0 + b] - mptr[k]);
                 q += z * z;
             }
             qbuf[b] = other_terms - 0.5 * q;
@@ -595,7 +624,7 @@ Rcpp::NumericVector dmvnrm_arma_AI_2026(Rcpp::NumericMatrix const &x,
 }
 ```
 
-Because `dmvnrm_arma_AI_2026` is written in register-blocked standard C++ with
+Because `dmvnrm_arma_AI_2026` is written in register-blocked plain C++ with
 stride-1 inner loops, modern compilers can auto-vectorize it automatically —
 compiling the exact same code with `-O3 -march=native` unlocks AVX2/FMA or NEON
 instructions without hand-written intrinsics.
@@ -603,7 +632,7 @@ instructions without hand-written intrinsics.
 ### Benchmarks
 
 We simulate the classic `n = 900,000, d = 8` dataset first, and define a small
-helper to display speedups relative to current `mvtnorm::dmvnorm()` (`1.00x`)
+helper to display speedups relative to current `mvtnorm::dmvnorm()` (`1.0x`)
 alongside the thread count (`cores`) as clean Markdown tables via
 `knitr::kable()`:
 
@@ -621,7 +650,7 @@ format_bench <- function(res, n_cores = cores, ref = "dmvnorm") {
         cores          = ifelse(grepl("(^|_)mc($|_)", res$test), n_cores, 1L),
         replications   = res$replications,
         elapsed        = res$elapsed,
-        speedup        = sprintf("%.2fx", ref_time / res$elapsed),
+        speedup        = sprintf("%.1fx", ref_time / res$elapsed),
         stringsAsFactors = FALSE
     )
     out <- out[order(out$elapsed), ]
@@ -631,12 +660,14 @@ format_bench <- function(res, n_cores = cores, ref = "dmvnorm") {
 ```
 
 First, let us measure the time spent purely copying `X` and `out` before any
-density math even starts:
+density math even starts. The const-reference input costs nothing; the
+by-value input and the `arma::vec` return value do:
 
 ```{r}
 ov <- benchmark(
-    arma_copy     = overhead_arma_copy(X),
-    rcpp_zerocopy = overhead_rcpp_zerocopy(X),
+    by_value_in_arma_out  = overhead_by_value(X),
+    const_ref_in_arma_out = overhead_arma_return(X),
+    const_ref_in_rcpp_out = overhead_none(X),
     order = "elapsed", replications = 100
 )[, 1:3]
 rownames(ov) <- NULL
@@ -698,9 +729,9 @@ format_bench(res_d100_log)
 Comparing the progression from 2013 to 2026 highlights two distinct layers of
 optimization:
 
-- **Algorithmic & memory-layout clarity (`dmvnrm_arma_2026`):** Avoiding hidden
-  R-to-Armadillo copies, precomputing `shift = mu * rooti`, walking column-major
-  blocks, and moving `exp()` inside the OpenMP loop keeps the code short,
+- **Algorithmic & memory-layout clarity (`dmvnrm_arma_2026`):** Writing the
+  result straight into R's memory, centering and walking column-major blocks,
+  and moving `exp()` inside the OpenMP loop keeps the code short,
   idiomatic, and easy for R/Rcpp developers to read and modify. On multi-core
   low-dimensional problems (`d = 8`), where memory bandwidth quickly becomes the
   limiting factor, this readable version already captures most of the available
@@ -708,10 +739,10 @@ optimization:
 - **Low-level micro-optimization (`dmvnrm_arma_AI_2026`):** Register tiling and
   `exp_block_fast` are noticeably harder to read than idiomatic RcppArmadillo.
   Yet the gains are substantial whenever computation rather than memory
-  bandwidth is the bottleneck — especially on a **single core** (where
-  `dmvnrm_arma_AI_2026` more than doubles `dmvnrm_arma_2026` at `d = 8`) or in
-  **higher dimensions** (`d = 100`, where it more than doubles
-  `dmvnrm_arma_2026` even across all cores).
+  bandwidth is the bottleneck — especially on a **single core** or in **higher
+  dimensions** (`d = 100`), where `dmvnrm_arma_2026` roughly matches
+  `dmvnrm_arma_mc_2020` across all cores while register tiling pulls clearly
+  ahead.
 - **A candid note on AI-assisted optimization:** Historically, getting beyond
   mathematical and statistical insights (such as Cholesky factorization and
   triangular solves) into hand-tuned register blocking and IEEE-754 polynomial
@@ -745,5 +776,47 @@ all(
     isTRUE(all.equal(truth_d8, dmvnrm_arma_AI_2026(X, means, sigma, FALSE, cores))),
     isTRUE(all.equal(truth_d100_log, dmvnrm_arma_2026(X_hi, means_hi, sigma_hi, TRUE, cores))),
     isTRUE(all.equal(truth_d100_log, dmvnrm_arma_AI_2026(X_hi, means_hi, sigma_hi, TRUE, cores)))
+)
+```
+
+Both benchmark shapes are multiples of 4 in `n` and `d`, so they never reach
+the row and column remainders of the blocked code. We therefore also check the
+2026 functions on awkward shapes, with and without `log`, on one and on all
+cores (`n = 5003` is large enough to pass the OpenMP gate):
+
+```{r}
+check_shape <- function(n, d, log, n_cores) {
+    S   <- crossprod(matrix(rnorm((d + 2) * d), d + 2, d))
+    mu  <- rnorm(d)
+    Xs  <- mvtnorm::rmvnorm(n, mu, S)
+    ref <- mvtnorm::dmvnorm(Xs, mu, S, log = log)
+    isTRUE(all.equal(ref, dmvnrm_arma_2026(Xs, mu, S, log, n_cores))) &&
+        isTRUE(all.equal(ref, dmvnrm_arma_AI_2026(Xs, mu, S, log, n_cores)))
+}
+shapes <- expand.grid(n = c(1:9, 255:259, 5003), d = c(1:9, 17),
+                      log = c(TRUE, FALSE), n_cores = c(1L, cores))
+all(mapply(check_shape, shapes$n, shapes$d, shapes$log, shapes$n_cores))
+```
+
+Finally, two cases the benchmark data cannot reveal: a mean that is large
+relative to the spread of the data (where log-densities should still agree to
+many more digits than `all.equal()`'s default tolerance), and far-tail points
+whose density is subnormal or underflows to zero, which take the `std::exp`
+fallback of `exp_block_fast`:
+
+```{r}
+mu_far <- c(170, 70000)
+S_far  <- matrix(c(1, 0.5, 0.5, 1), 2) * 1e-4
+X_far  <- rbind(mvtnorm::rmvnorm(1001, mu_far, S_far),
+                mu_far + c(0.19, -0.19),   # subnormal density
+                mu_far + c(0.40, -0.40))   # density underflows to 0
+truth_far_log <- mvtnorm::dmvnorm(X_far, mu_far, S_far, log = TRUE)
+truth_far     <- mvtnorm::dmvnorm(X_far, mu_far, S_far, log = FALSE)
+
+all(
+    isTRUE(all.equal(truth_far_log, dmvnrm_arma_2026(X_far, mu_far, S_far, TRUE), tolerance = 1e-12)),
+    isTRUE(all.equal(truth_far_log, dmvnrm_arma_AI_2026(X_far, mu_far, S_far, TRUE), tolerance = 1e-12)),
+    isTRUE(all.equal(truth_far, dmvnrm_arma_2026(X_far, mu_far, S_far, FALSE))),
+    isTRUE(all.equal(truth_far, dmvnrm_arma_AI_2026(X_far, mu_far, S_far, FALSE)))
 )
 ```
