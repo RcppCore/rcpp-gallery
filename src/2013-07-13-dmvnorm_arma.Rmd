@@ -56,8 +56,9 @@ backsolve, as used in `Mahalanobis_2020` below.)
 We also include the original 2013 translation of `mvtnorm::dmvnorm()`
 (`dmvnorm_arma_2013`) and the original OpenMP version (`dmvnrm_arma_mc_2013`).
 Note that the original 2013 post had an integer division `-(xdim/2)` in
-`constants`, which was corrected to `-(double)xdim / 2.0` in 2020 so odd
-dimensions are handled accurately.
+`constants`, which was corrected to a floating-point division (in 2014 for the
+single-core function, in 2020 for the OpenMP version) so odd dimensions are
+handled accurately.
 
 To enable OpenMP in Rcpp chunks, we use `// [[Rcpp::plugins(openmp)]]` (or in a
 package, `$(SHLIB_OPENMP_CXXFLAGS)` in `src/Makevars`), and detect physical
@@ -194,8 +195,9 @@ arma::vec dmvnrm_arma_2020(arma::mat const &x,
     return exp(out);
 }
 
-/* C++ version of the dtrmv BLAS function */
-void inplace_tri_mat_mult(arma::rowvec &x, arma::mat const &trimat) {
+/* C++ version of the dtrmv BLAS function (static inline, so that it is still
+   inlined now that two functions in this chunk call it) */
+static inline void inplace_tri_mat_mult(arma::rowvec &x, arma::mat const &trimat) {
     arma::uword const n = trimat.n_cols;
 
     for (unsigned j = n; j-- > 0;) {
@@ -291,7 +293,7 @@ arma::vec dmvnorm_arma_2020(arma::mat const &x,
 
 Can we beat the 2020 OpenMP implementation without resorting to
 architecture-specific SIMD intrinsics? Profiling `dmvnrm_arma_mc_2020` on a
-`900,000 x 8` matrix reveals four major bottlenecks that remain hidden at first
+`900,000 x 8` matrix reveals four opportunities that remain hidden at first
 glance:
 
 1. **Copying the result (the input is already free):** RcppArmadillo maps a
@@ -318,7 +320,9 @@ glance:
    whenever the mean is large relative to the spread of the data and costs
    several digits of accuracy; centering first is nearly free and keeps full
    precision.) Moving `exp()` inside the parallel block loop avoids a second
-   pass over the output vector and parallelizes the exponentials across cores.
+   pass over the output vector and the temporary that pass needs. (Armadillo
+   already spreads a large `exp(out)` over several threads, so the saving is
+   the extra pass rather than the threading.)
 4. **Register tiling & vectorizable `exp()` (AI-assisted micro-kernel):** In
    `dmvnrm_arma_AI_2026`, we push one tier further — still portable C++ with
    no CPU intrinsics, only the widely supported `__restrict__` and
@@ -330,6 +334,11 @@ glance:
    subnormals, overflow, or non-finite inputs). Notice that unlike
    `dmvnrm_arma_2026`, this code is substantially harder for most human
    developers to read or write by hand; we return to that trade-off below.
+
+These do not matter equally everywhere. With many cores and a small `d`, most
+of the gain of `dmvnrm_arma_2026` over `dmvnrm_arma_mc_2020` comes from items 1
+and 3; the column-major blocking of item 2 pays mainly on a single core, and it
+is what makes the register tiling of item 4 possible.
 
 Both 2026 functions also gate OpenMP on problem size, so small MCMC batches
 never pay thread-pool overhead, and check the dimensions of `mean` and `sigma`
@@ -634,7 +643,13 @@ instructions without hand-written intrinsics.
 We simulate the classic `n = 900,000, d = 8` dataset first, and define a small
 helper to display speedups relative to current `mvtnorm::dmvnorm()` (`1.0x`)
 alongside the thread count (`cores`) as clean Markdown tables via
-`knitr::kable()`:
+`knitr::kable()`. The `cores` column is the number of threads used by each
+function's main loop. Where OpenMP is available, RcppArmadillo compiles with it
+enabled, and Armadillo then spreads large element-wise operations over up to
+eight threads on its own. That includes the final `exp(out)` of the 2013 and
+2020 functions, so with `log = FALSE` their `cores = 1` rows are not strictly
+single-threaded. The 2026 functions apply `exp()` block by block inside their
+own loop and use exactly the threads requested:
 
 ```{r}
 set.seed(123)
