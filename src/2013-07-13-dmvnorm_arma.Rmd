@@ -404,6 +404,37 @@ Rcpp::NumericVector overhead_none(arma::mat const &x) {
 }
 ```
 
+#### Reading the 4-by-4 loop
+
+For one centered observation `y` with four variables, we want `z = y %*% rooti`.
+Since `rooti` is upper triangular, the first value of `y` contributes to all
+four outputs, the second to the last three, and so on. We can write the same
+product in R by taking one input at a time:
+
+```{r, eval = FALSE}
+z <- numeric(4)
+for (k in 1:4) {
+    j <- k:4
+    z[j] <- z[j] + y[k] * rooti[k, j]
+}
+```
+
+Now imagine doing this for four observations at once. In the C++ code, `z0`
+holds the first output for all four observations, `z1` holds the second, and so
+on. R stores those four observations next to each other within each input
+column. The compiler can load them together and reuse the centered values across
+several outputs while keeping the running sums in registers. This is called
+**register blocking**.
+
+The three short loops labeled "Upper-triangular corner" are the last three steps
+of our R example. Once all four outputs are ready, we add their squares to `q`.
+We never need to store the full transformed matrix.
+
+The faster exponential is a separate optimization. We write
+`exp(x) = 2^k * exp(r)`, choosing `k` so that `abs(r) <= log(2) / 2`. That
+leaves a small interval where a polynomial works well. When we request
+log-densities, the code skips this step entirely.
+
 Now we define both 2026 implementations: `dmvnrm_arma_2026` (short, idiomatic,
 R-like RcppArmadillo) and `dmvnrm_arma_AI_2026` (AI-assisted register-blocked
 portable C++ with RcppArmadillo Cholesky decomposition):
