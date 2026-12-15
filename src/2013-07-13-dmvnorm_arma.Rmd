@@ -1,9 +1,9 @@
 ---
 title: Faster Multivariate Normal densities with RcppArmadillo and OpenMP
-author: Nino Hardt, Dicko Ahmadou, Benjamin Christoffersen
+author: Nino Hardt (2013, 2026), Dicko Ahmadou (2013), Benjamin Christoffersen (2020)
 license: GPL (>= 2)
 tags: armadillo openmp featured
-updated: Dec 13, 2026
+updated: Feb 2, 2020 and Dec 15, 2026
 summary: Fast implementation of Multivariate Normal density using RcppArmadillo and OpenMP.
 ---
 
@@ -829,10 +829,12 @@ optimization:
   approximations required specialized systems-programming work that was rarely
   worth doing by hand for a statistical routine. Being open about the workflow
   here: `dmvnrm_arma_AI_2026` and `exp_block_fast` were developed and profiled
-  with AI assistance. Beyond algorithmic optimization grounded in math and
-  statistics, AI can push low-level C++ performance significantly further,
-  provided every optimization is backed by thorough numerical verification
-  against a trusted reference implementation.
+  using Gemini 4 Neon (High) in Google Antigravity, then cross-checked and
+  refined with Claude Fable-5.2 and GPT-6.3-Astra (the latter also helping with
+  the 4-by-4 register-blocking walkthrough above). Beyond algorithmic
+  optimization grounded in math and statistics, AI can push low-level C++
+  performance significantly further, provided every optimization is backed by
+  thorough numerical verification against a trusted reference implementation.
 
 ### Verification
 
