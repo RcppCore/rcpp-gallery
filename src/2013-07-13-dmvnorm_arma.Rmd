@@ -15,7 +15,7 @@ dramatic increases in speed by using efficient algorithms, RcppArmadillo,
 memory-layout-aware C++, and OpenMP.
 
 This post has evolved over more than a decade alongside R, `mvtnorm`, and
-RcppArmadillo — from the original 2013 implementation, to Benjamin
+RcppArmadillo, from the original 2013 implementation, to Benjamin
 Christoffersen's 2020 refinements, to a 2026 revisit focused on zero-copy Rcpp
 interfaces and column-major cache locality. To reflect that evolution, each
 function below is suffixed with the year its implementation first appeared in
@@ -65,7 +65,33 @@ package, `$(SHLIB_OPENMP_CXXFLAGS)` in `src/Makevars`), and detect physical
 cores via `parallel::detectCores(logical = FALSE)`:
 
 ```{r}
-cores <- parallel::detectCores(logical = FALSE)
+detected_cores <- parallel::detectCores(logical = FALSE)
+cores <- if (is.na(detected_cores)) 1L else detected_cores
+```
+
+```{r, echo=FALSE}
+arch <- unname(Sys.info()[["machine"]])
+cpu_model <- function() {
+    model <- tryCatch(switch(Sys.info()[["sysname"]],
+        Windows = suppressWarnings(utils::readRegistry(
+            "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            hive = "HLM"
+        )$ProcessorNameString),
+        Darwin = system2("sysctl", c("-n", "machdep.cpu.brand_string"),
+                         stdout = TRUE, stderr = FALSE),
+        Linux = {
+            info <- readLines("/proc/cpuinfo", warn = FALSE)
+            line <- grep("^model name\\s*:", info, value = TRUE)
+            sub("^[^:]+:\\s*", "", line)
+        }
+    ), error = function(e) NULL)
+    if (!length(model) || is.na(model[1])) return("")
+    trimws(model[1])
+}
+model <- cpu_model()
+hardware <- paste(c(arch, if (nzchar(model)) model), collapse = ", ")
+core_info <- if (is.na(detected_cores)) "core count unavailable" else
+    sprintf("%d cores detected", detected_cores)
 ```
 
 ```{r, engine='Rcpp'}
@@ -324,38 +350,40 @@ glance:
    already spreads a large `exp(out)` over several threads, so the saving is
    the extra pass rather than the threading.)
 4. **Register tiling & vectorizable `exp()` (AI-assisted micro-kernel):** In
-   `dmvnrm_arma_AI_2026`, we push one tier further — still portable C++ with
-   no CPU intrinsics, only the widely supported `__restrict__` and
-   `#pragma omp simd` hints — by tiling 4 rows by 4 columns of `rooti` so
+   `dmvnrm_arma_AI_2026`, we push one tier further (still portable C++ with no
+   CPU intrinsics, only the widely supported `__restrict__` and
+   `#pragma omp simd` hints) by tiling 4 rows by 4 columns of `rooti` so
    intermediate accumulators stay in CPU registers (avoiding L1 write-backs)
-   and using a vectorizable `exp()` (`exp_block_fast`: Cody–Waite range
+   and using a vectorizable `exp()` (`exp_block_fast`: Cody-Waite range
    reduction plus a degree-12 Taylor polynomial, within a few ULP of
    `std::exp`) for normal finite log-densities (falling back to `std::exp` for
    subnormals, overflow, or non-finite inputs). Notice that unlike
    `dmvnrm_arma_2026`, this code is substantially harder for most human
    developers to read or write by hand; we return to that trade-off below.
 
-These do not matter equally everywhere. With many cores and a small `d`, most
-of the gain of `dmvnrm_arma_2026` over `dmvnrm_arma_mc_2020` comes from items 1
-and 3; the column-major blocking of item 2 pays mainly on a single core, and it
-is what makes the register tiling of item 4 possible.
+Writing directly into an R vector avoids a result copy, while working on blocks
+of rows lets the inner loops walk contiguous values in each column. The benefit
+of each change depends on the matrix dimensions, thread count, and hardware.
 
 Both 2026 functions also gate OpenMP on problem size, so small MCMC batches
 never pay thread-pool overhead, and check the dimensions of `mean` and `sigma`
 up front, since code that indexes blocks of memory directly would otherwise
 read out of bounds rather than raise an error.
 
-First, we can measure these copies directly. Each function below does nothing
-but accept `X` and return an uninitialized vector of length `n`:
+First, we can measure these copies directly. Each function below copies the
+first column of a nonempty input matrix into a new result vector, so all three
+do the same useful work:
 
 ```{r, engine='Rcpp'}
 // [[Rcpp::depends(RcppArmadillo)]]
 #include <RcppArmadillo.h>
+#include <algorithm>
 
 // 2013-style signature: by-value input (copied), arma::vec result (copied)
 // [[Rcpp::export]]
 arma::vec overhead_by_value(arma::mat x) {
     arma::vec out(x.n_rows, arma::fill::none);
+    std::copy_n(x.colptr(0), x.n_rows, out.begin());
     return out;
 }
 
@@ -363,6 +391,7 @@ arma::vec overhead_by_value(arma::mat x) {
 // [[Rcpp::export]]
 arma::vec overhead_arma_return(arma::mat const &x) {
     arma::vec out(x.n_rows, arma::fill::none);
+    std::copy_n(x.colptr(0), x.n_rows, out.begin());
     return out;
 }
 
@@ -370,11 +399,12 @@ arma::vec overhead_arma_return(arma::mat const &x) {
 // [[Rcpp::export]]
 Rcpp::NumericVector overhead_none(arma::mat const &x) {
     Rcpp::NumericVector out(Rcpp::no_init(x.n_rows));
+    std::copy_n(x.colptr(0), x.n_rows, out.begin());
     return out;
 }
 ```
 
-Now we define both 2026 implementations — `dmvnrm_arma_2026` (short, idiomatic,
+Now we define both 2026 implementations: `dmvnrm_arma_2026` (short, idiomatic,
 R-like RcppArmadillo) and `dmvnrm_arma_AI_2026` (AI-assisted register-blocked
 portable C++ with RcppArmadillo Cholesky decomposition):
 
@@ -634,7 +664,7 @@ Rcpp::NumericVector dmvnrm_arma_AI_2026(arma::mat const &x,
 ```
 
 Because `dmvnrm_arma_AI_2026` is written in register-blocked plain C++ with
-stride-1 inner loops, modern compilers can auto-vectorize it automatically —
+stride-1 inner loops, modern compilers can auto-vectorize it automatically:
 compiling the exact same code with `-O3 -march=native` unlocks AVX2/FMA or NEON
 instructions without hand-written intrinsics.
 
@@ -642,14 +672,19 @@ instructions without hand-written intrinsics.
 
 We simulate the classic `n = 900,000, d = 8` dataset first, and define a small
 helper to display speedups relative to current `mvtnorm::dmvnorm()` (`1.0x`)
-alongside the thread count (`cores`) as clean Markdown tables via
-`knitr::kable()`. The `cores` column is the number of threads used by each
-function's main loop. Where OpenMP is available, RcppArmadillo compiles with it
-enabled, and Armadillo then spreads large element-wise operations over up to
-eight threads on its own. That includes the final `exp(out)` of the 2013 and
-2020 functions, so with `log = FALSE` their `cores = 1` rows are not strictly
-single-threaded. The 2026 functions apply `exp()` block by block inside their
-own loop and use exactly the threads requested:
+alongside the requested thread count (`cores`) as clean Markdown tables via
+`knitr::kable()`.
+
+These benchmarks ran on `r hardware` (`r core_info`). For multicore runs we
+requested `r cores` OpenMP threads. The `cores` column reports the requested
+thread count for each function's main loop. Where OpenMP is available,
+RcppArmadillo compiles with it enabled, and Armadillo then spreads large
+element-wise operations over several threads on its own. That includes the final
+`exp(out)` of the 2013 and 2020 functions, so with `log = FALSE` their
+`cores = 1` rows are not strictly single-threaded. The 2026 functions apply
+`exp()` block by block inside their own loop and use only the threads requested.
+CPU architecture, compiler settings, BLAS/Armadillo threading, and system load
+all affect timings, so your mileage may vary (YMMV):
 
 ```{r}
 set.seed(123)
@@ -674,9 +709,10 @@ format_bench <- function(res, n_cores = cores, ref = "dmvnorm") {
 }
 ```
 
-First, let us measure the time spent purely copying `X` and `out` before any
-density math even starts. The const-reference input costs nothing; the
-by-value input and the `arma::vec` return value do:
+First, let us compare the three copy-overhead functions on `X`. All three copy
+the first column of `X` into a new output vector, so differences in elapsed time
+reflect the extra cost of passing the matrix by value and returning an Armadillo
+vector through Rcpp:
 
 ```{r}
 ov <- benchmark(
@@ -744,20 +780,18 @@ format_bench(res_d100_log)
 Comparing the progression from 2013 to 2026 highlights two distinct layers of
 optimization:
 
-- **Algorithmic & memory-layout clarity (`dmvnrm_arma_2026`):** Writing the
-  result straight into R's memory, centering and walking column-major blocks,
-  and moving `exp()` inside the OpenMP loop keeps the code short,
-  idiomatic, and easy for R/Rcpp developers to read and modify. On multi-core
-  low-dimensional problems (`d = 8`), where memory bandwidth quickly becomes the
-  limiting factor, this readable version already captures most of the available
-  speedup over the 2020 implementation.
-- **Low-level micro-optimization (`dmvnrm_arma_AI_2026`):** Register tiling and
-  `exp_block_fast` are noticeably harder to read than idiomatic RcppArmadillo.
-  Yet the gains are substantial whenever computation rather than memory
-  bandwidth is the bottleneck — especially on a **single core** or in **higher
-  dimensions** (`d = 100`), where `dmvnrm_arma_2026` roughly matches
-  `dmvnrm_arma_mc_2020` across all cores while register tiling pulls clearly
-  ahead.
+- **Start with `dmvnrm_arma_2026`:** Writing the result straight into R's
+  memory, centering and walking column-major blocks, and moving `exp()` inside
+  the OpenMP loop keeps the code short, idiomatic, and close to Armadillo
+  notation so it is easy to adapt. Compare it with the 2020 OpenMP version on a
+  workload representative of your application and hardware.
+- **Consider `dmvnrm_arma_AI_2026` when evaluation time matters:** Register
+  tiling and `exp_block_fast` are noticeably harder to read than idiomatic
+  RcppArmadillo, but can improve throughput further whenever compute rather than
+  memory bandwidth is the bottleneck (for example on a single core or at higher
+  dimensions). Note that the log-density benchmark skips the exponential, so any
+  gains there come from the tiled linear algebra and memory layout. Always check
+  both speed and numerical accuracy on your target machine.
 - **A candid note on AI-assisted optimization:** Historically, getting beyond
   mathematical and statistical insights (such as Cholesky factorization and
   triangular solves) into hand-tuned register blocking and IEEE-754 polynomial
@@ -765,7 +799,7 @@ optimization:
   worth doing by hand for a statistical routine. Being open about the workflow
   here: `dmvnrm_arma_AI_2026` and `exp_block_fast` were developed and profiled
   with AI assistance. Beyond algorithmic optimization grounded in math and
-  statistics, AI can push low-level C++ performance significantly further —
+  statistics, AI can push low-level C++ performance significantly further,
   provided every optimization is backed by thorough numerical verification
   against a trusted reference implementation.
 
@@ -828,10 +862,29 @@ X_far  <- rbind(mvtnorm::rmvnorm(1001, mu_far, S_far),
 truth_far_log <- mvtnorm::dmvnorm(X_far, mu_far, S_far, log = TRUE)
 truth_far     <- mvtnorm::dmvnorm(X_far, mu_far, S_far, log = FALSE)
 
+got_far_2026 <- dmvnrm_arma_2026(X_far, mu_far, S_far, FALSE)
+got_far_AI   <- dmvnrm_arma_AI_2026(X_far, mu_far, S_far, FALSE)
+
+# Check the subnormal and exact-underflow tail points explicitly, since
+# all.equal() on the full vector is scaled by the ~1000 bulk densities
+check_tail <- function(actual, expected) {
+    ref <- tail(expected, 2L)
+    got <- tail(actual, 2L)
+    stopifnot(
+        ref[1] > 0, ref[1] < .Machine$double.xmin, ref[2] == 0,
+        got[1] > 0, got[1] < .Machine$double.xmin,
+        abs(got[1] / ref[1] - 1) < 1e-10,
+        got[2] == 0
+    )
+    TRUE
+}
+
 all(
     isTRUE(all.equal(truth_far_log, dmvnrm_arma_2026(X_far, mu_far, S_far, TRUE), tolerance = 1e-12)),
     isTRUE(all.equal(truth_far_log, dmvnrm_arma_AI_2026(X_far, mu_far, S_far, TRUE), tolerance = 1e-12)),
-    isTRUE(all.equal(truth_far, dmvnrm_arma_2026(X_far, mu_far, S_far, FALSE))),
-    isTRUE(all.equal(truth_far, dmvnrm_arma_AI_2026(X_far, mu_far, S_far, FALSE)))
+    isTRUE(all.equal(truth_far, got_far_2026)),
+    isTRUE(all.equal(truth_far, got_far_AI)),
+    check_tail(got_far_2026, truth_far),
+    check_tail(got_far_AI, truth_far)
 )
 ```
